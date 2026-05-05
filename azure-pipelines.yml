@@ -1,0 +1,131 @@
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  ACR_NAME: 'registerforproject1'
+  AKS_CLUSTER: 'aks'
+  RESOURCE_GROUP: 'VisualStudioOnline-BD8D1EEF2FC9424E87EFB97D9ECD6DEB'
+  IMAGE_TAG: $(Build.BuildId)
+
+stages:
+
+# ─────────────────────────────────────────
+# STAGE 1: Build & Push Backend Image (First)
+# ─────────────────────────────────────────
+- stage: BuildBackend
+  displayName: 'Build & Push Backend'
+  jobs:
+    - job: BuildBackend
+      pool:
+        vmImage: 'ubuntu-latest'
+      steps:
+        - task: Docker@2
+          displayName: 'Build & Push Backend'
+          inputs:
+            containerRegistry: 'acr-1'
+            repository: 'backend'
+            command: 'buildAndPush'
+            Dockerfile: 'backend/Dockerfile'
+            tags: |
+              $(IMAGE_TAG)
+              latest
+
+# ─────────────────────────────────────────
+# STAGE 2: Build & Push Frontend Image (Second)
+# ─────────────────────────────────────────
+- stage: BuildFrontend
+  displayName: 'Build & Push Frontend'
+  dependsOn: BuildBackend  # Wait for Backend Build
+  jobs:
+    - job: BuildFrontend
+      pool:
+        vmImage: 'ubuntu-latest'
+      steps:
+        - task: Docker@2
+          displayName: 'Build & Push Frontend'
+          inputs:
+            containerRegistry: 'acr-1'
+            repository: 'frontend'
+            command: 'buildAndPush'
+            Dockerfile: 'frontend/Dockerfile'
+            tags: |
+              $(IMAGE_TAG)
+              latest
+
+# ─────────────────────────────────────────
+# STAGE 3: Deploy Backend to AKS (Third)
+# ─────────────────────────────────────────
+- stage: DeployBackend
+  displayName: 'Deploy Backend to AKS'
+  dependsOn: BuildFrontend # Wait for Frontend Build to finish
+  variables:
+    - group: backend-secrets
+  jobs:
+    - job: DeployBackend
+      pool:
+        vmImage: 'ubuntu-latest'
+      steps:
+        - task: AzureCLI@2
+          displayName: 'Get AKS Credentials'
+          inputs:
+            azureSubscription: 'connection1'
+            scriptType: 'bash'
+            scriptLocation: 'inlineScript'
+            inlineScript: |
+              az aks get-credentials \
+                --resource-group $(RESOURCE_GROUP) \
+                --name $(AKS_CLUSTER) \
+                --overwrite-existing
+
+        - task: Bash@3
+          displayName: 'Create K8s Secret'
+          inputs:
+            targetType: 'inline'
+            script: |
+              kubectl create secret generic backend-secrets \
+                --from-literal=MONGO_URL="$(MONGO_URL)" \
+                --from-literal=JWT_SECRET="$(JWT_SECRET)" \
+                --from-literal=STRIPE_SECRET_KEY="$(STRIPE_SECRET_KEY)" \
+                --from-literal=SALT_ROUNDS="$(SALT_ROUNDS)" \
+                --dry-run=client -o yaml | kubectl apply -f -
+
+        - task: KubernetesManifest@1
+          displayName: 'Deploy Backend'
+          inputs:
+            action: 'deploy'
+            connectionType: 'azureResourceManager'
+            azureSubscriptionConnection: 'connection1'
+            azureResourceGroup: $(RESOURCE_GROUP)
+            kubernetesCluster: $(AKS_CLUSTER)
+            manifests: |
+              backend/deployment.yaml
+              backend/service.yaml
+            containers: |
+              registerforproject1.azurecr.io/backend:$(Build.BuildId)
+
+# ─────────────────────────────────────────
+# STAGE 4: Deploy Frontend to AKS (Last)
+# ─────────────────────────────────────────
+- stage: DeployFrontend
+  displayName: 'Deploy Frontend to AKS'
+  dependsOn: DeployBackend # Wait for Backend Deployment
+  jobs:
+    - job: DeployFrontend
+      pool:
+        vmImage: 'ubuntu-latest'
+      steps:
+        - task: KubernetesManifest@1
+          displayName: 'Deploy Frontend'
+          inputs:
+            action: 'deploy'
+            connectionType: 'azureResourceManager'
+            azureSubscriptionConnection: 'connection1'
+            azureResourceGroup: $(RESOURCE_GROUP)
+            kubernetesCluster: $(AKS_CLUSTER)
+            manifests: |
+              frontend/deployment.yaml
+              frontend/service.yaml
+            containers: |
+              registerforproject1.azurecr.io/frontend:$(Build.BuildId)
